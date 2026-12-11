@@ -18,10 +18,12 @@ constexpr uint8_t LED_RED_PIN   = 33;
 constexpr bool IR_ACTIVE_LOW = true;
 
 // --- Timing Constants ---
-constexpr unsigned long IR_DEBOUNCE_MS   = 350;
-constexpr unsigned long RFID_COOLDOWN_MS = 1200;
-constexpr unsigned long WIFI_RETRY_MS    = 10000;
-constexpr int           HTTP_TIMEOUT_MS  = 3500;
+constexpr unsigned long IR_DEBOUNCE_MS      = 350;
+constexpr unsigned long RFID_POLL_MS        = 50;
+constexpr unsigned long RFID_COOLDOWN_MS    = 1200;
+constexpr unsigned long RFID_HEALTHCHECK_MS = 5000;
+constexpr unsigned long WIFI_RETRY_MS       = 15000;
+constexpr int           HTTP_TIMEOUT_MS     = 3500;
 
 enum SlotState {
   STATE_VACANT,
@@ -40,7 +42,9 @@ bool rawIrPrev = false;
 bool bikePresent = false;
 unsigned long lastIrChangeMs = 0;
 
+unsigned long lastRfidPollMs = 0;
 unsigned long lastRfidScanMs = 0;
+unsigned long lastHealthCheckMs = 0;
 unsigned long rejectFlashUntilMs = 0;
 unsigned long lastWifiCheckMs = 0;
 
@@ -69,8 +73,28 @@ void beepShort(int count, int onMs = 80, int offMs = 80) {
   }
 }
 
+void initRfidReader() {
+  rfid.PCD_Init();
+  delay(50);
+  rfid.PCD_AntennaOn();
+}
+
+void checkRfidHealth() {
+  unsigned long now = millis();
+  if ((now - lastHealthCheckMs) < RFID_HEALTHCHECK_MS) return;
+  lastHealthCheckMs = now;
+
+  byte txCtrl = rfid.PCD_ReadRegister(rfid.TxControlReg);
+  byte ver = rfid.PCD_ReadRegister(rfid.VersionReg);
+  if ((txCtrl & 0x03) != 0x03 || ver == 0x00 || ver == 0xFF) {
+    Serial.printf("[RFID WARN] Re-initializing reader (ver=0x%02X, tx=0x%02X)\n", ver, txCtrl);
+    initRfidReader();
+  }
+}
+
 void connectWiFi() {
   WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.print("[WiFi] Connecting to ");
   Serial.print(WIFI_SSID);
@@ -95,8 +119,7 @@ void maintainWiFi() {
   if ((now - lastWifiCheckMs) >= WIFI_RETRY_MS) {
     lastWifiCheckMs = now;
     Serial.println("[WiFi] Disconnected — attempting reconnect...");
-    WiFi.disconnect();
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    WiFi.reconnect();
   }
 }
 
@@ -224,6 +247,9 @@ void handleIrUpdate() {
 
 void handleRfidUpdate() {
   unsigned long now = millis();
+  if ((now - lastRfidPollMs) < RFID_POLL_MS) return;
+  lastRfidPollMs = now;
+
   if ((now - lastRfidScanMs) < RFID_COOLDOWN_MS) return;
 
   if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) {
@@ -241,7 +267,6 @@ void handleRfidUpdate() {
 
   switch (currentState) {
     case STATE_VACANT: {
-      // Slot is empty: send scan to /telemetry/scan so Web Registry can auto-fill UID
       String resp;
       String payload = String("{\"rfid_uid\":\"") + uid + "\"}";
       int code = postJson("/telemetry/scan", payload, resp);
@@ -315,21 +340,22 @@ void setup() {
   digitalWrite(LED_GREEN_PIN, LOW);
   digitalWrite(LED_RED_PIN, LOW);
 
-  SPI.begin(18, 19, 23, SS_PIN);
-  rfid.PCD_Init();
-  delay(50);
-
   bikePresent = readRawIrPresent();
   rawIrPrev = bikePresent;
 
   Serial.println("\n=== CampusCycle Networked ESP32 Rack Node ===");
-  rfid.PCD_DumpVersionToSerial();
+
   connectWiFi();
+
+  SPI.begin(18, 19, 23, SS_PIN);
+  initRfidReader();
+  rfid.PCD_DumpVersionToSerial();
   Serial.println("[STATE] -> VACANT");
 }
 
 void loop() {
   maintainWiFi();
+  checkRfidHealth();
   handleIrUpdate();
   handleRfidUpdate();
   updateIndicators();
